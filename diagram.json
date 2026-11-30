@@ -10,7 +10,7 @@
       "top": -17.1,
       "left": -267.8,
       "rotate": 180,
-      "attrs": {}
+      "attrs": { "value": "51" }
     },
     {
       "type": "wokwi-potentiometer",
@@ -18,7 +18,7 @@
       "top": -17.1,
       "left": -363.8,
       "rotate": 180,
-      "attrs": {}
+      "attrs": { "value": "102" }
     },
     {
       "type": "wokwi-potentiometer",
@@ -26,7 +26,7 @@
       "top": -17.1,
       "left": -181.4,
       "rotate": 180,
-      "attrs": {}
+      "attrs": { "value": "26" }
     },
     {
       "type": "board-ssd1306",
@@ -65,7 +65,7 @@
       "top": 28.2,
       "left": -25.8,
       "rotate": 90,
-      "attrs": { "color": "green" }
+      "attrs": { "color": "green", "key": "P" }
     },
     {
       "type": "wokwi-pushbutton",
@@ -73,7 +73,7 @@
       "top": 105,
       "left": -25.8,
       "rotate": 90,
-      "attrs": { "color": "red" }
+      "attrs": { "color": "red", "key": "A" }
     },
     {
       "type": "wokwi-resistor",
@@ -90,7 +90,42 @@
       "left": 157.4,
       "attrs": { "color": "red" }
     },
-    { "type": "wokwi-buzzer", "id": "bz1", "top": 16.5, "left": 110.1, "rotate": 90, "attrs": {} }
+    { "type": "wokwi-buzzer", "id": "bz1", "top": 16.5, "left": 110.1, "rotate": 90, "attrs": {} },
+    {
+      "type": "wokwi-text",
+      "id": "labelHvac",
+      "top": 65,
+      "left": -347,
+      "attrs": { "text": "HVAC" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "labelKitchen",
+      "top": 65,
+      "left": -256,
+      "attrs": { "text": "Kitchen" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "labelLights",
+      "top": 65,
+      "left": -165,
+      "attrs": { "text": "Lights" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "labelPage",
+      "top": 44,
+      "left": -81,
+      "attrs": { "text": "PAGE" }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "labelAck",
+      "top": 121,
+      "left": -139,
+      "attrs": { "text": "ACK / REARM" }
+    }
   ],
   "connections": [
     [ "esp:3V3", "pot1:VCC", "red", [ "h-202.25" ] ],
