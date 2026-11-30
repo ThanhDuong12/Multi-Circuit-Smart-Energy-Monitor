@@ -1,5 +1,9 @@
+// Multi-Circuit Smart Energy Monitor
+// The monitor joins Wokwi-GUEST while the local meter and alarm controls run.
+
 #include <Arduino.h>
 #include <Wire.h>
+#include <WiFi.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <driver/ledc.h>
@@ -172,7 +176,7 @@ void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action acti
   snapshot_.budgetWarning = totalCost >= kBudget * 0.8;
   if (!snapshot_.budgetAlert && totalCost >= kBudget) audibleEvents_ |= kBudgetEvent;
   snapshot_.budgetAlert = totalCost >= kBudget;
-  // Default false: no network, verified clock, tier surcharge or anomaly provider in this demo.
+  // The display task reads the Wi-Fi status directly from the ESP32.
   started_ = true;
 }
 
@@ -404,6 +408,11 @@ void MonitorUi::draw(Canvas& canvas, const Snapshot& snapshot) const {
 
 // ESP32 wiring and FreeRTOS tasks
 
+constexpr char kWifiSsid[] = "Wokwi-GUEST";
+constexpr int kWifiChannel = 6;
+constexpr uint32_t kWifiRetryMs = 15000;
+uint32_t lastWifiAttemptMs;
+
 constexpr uint8_t kPotPins[] = {32, 33, 34};
 constexpr uint8_t kRelayPins[] = {25, 26, 27};
 constexpr uint8_t kPagePin = 16, kAckPin = 17, kLedPin = 19, kBuzzerPin = 18;
@@ -503,7 +512,15 @@ void setup() {
       (!displayReady || xTaskCreate(displayTask, "display", 6144, nullptr, 1, nullptr) == pdPASS) &&
       xTaskCreate(controlTask, "control", 4096, nullptr, 3, nullptr) == pdPASS;
   if (!running) Serial.println("Task setup failed; relay outputs remain disabled.");
-  else Serial.println("OFFLINE UI DEMO | 120 V | $0.15/kWh | no NTP or MQTT");
+  else {
+    Serial.println("ENERGY MONITOR | 120 V | $0.15/kWh");
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(false);
+    Serial.println("Connecting to Wokwi-GUEST...");
+    WiFi.begin(kWifiSsid, "", kWifiChannel);
+    lastWifiAttemptMs = millis();
+  }
 }
 
 static void controlTask(void*) {
@@ -569,6 +586,7 @@ static void displayTask(void*) {
   for (;;) {
     Reading reading;
     if (xQueuePeek(latestReading, &reading, 0) == pdTRUE) {
+      reading.display.networkOnline = WiFi.status() == WL_CONNECTED;
       display.clearDisplay();
       xSemaphoreTake(uiLock, portMAX_DELAY);
       ui.sample(reading.atMs, reading.display);
@@ -589,8 +607,27 @@ static const char* serialStateLabel(energy::CircuitState state) {
   }
 }
 
+static void serviceWifi() {
+  static bool wasConnected = false;
+  const bool connected = WiFi.status() == WL_CONNECTED;
+  const uint32_t now = millis();
+  if (connected && !wasConnected) {
+    Serial.print("Wi-Fi connected to Wokwi-GUEST, IP ");
+    Serial.println(WiFi.localIP());
+  } else if (!connected && wasConnected) {
+    Serial.println("Wi-Fi disconnected.");
+  }
+  if (!connected && (wasConnected || now - lastWifiAttemptMs >= kWifiRetryMs)) {
+    Serial.println("Reconnecting to Wokwi-GUEST...");
+    WiFi.begin(kWifiSsid, "", kWifiChannel);
+    lastWifiAttemptMs = now;
+  }
+  wasConnected = connected;
+}
+
 void loop() {
-  // The Arduino loop task owns the UART. Serial output cannot delay the control loop.
+  // Wi-Fi retries and serial output run independently of the meter and controls.
+  if (running) serviceWifi();
   Reading reading;
   if (running && xQueuePeek(latestReading, &reading, 0) == pdTRUE) {
     const char* names[] = {"Kitchen", "HVAC", "Lights"};
