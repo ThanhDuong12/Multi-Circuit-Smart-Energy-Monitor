@@ -1,5 +1,9 @@
 // Multi-Circuit Smart Energy Monitor
-// The monitor joins Wokwi-GUEST while the local meter and alarm controls run.
+// Three knobs simulate current demand for Kitchen, HVAC and Lights. The ESP32
+// uses those readings to estimate power and cost, switch each simulated relay,
+// and show what happened on the OLED. The local controls also work offline.
+// Green cycles the three pages. Tap and release red to silence an alarm;
+// turn down the overloaded circuit and hold red to request a restart.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -33,8 +37,9 @@ struct Circuit {
   CircuitState state;
 };
 
-// One consistent control-frame copy, ordered kitchen, HVAC, lights.
-// Cost is in dollars; budgetPercent is 0..100 at or below the budget.
+// One control update supplies all three circuits in Kitchen, HVAC, Lights order.
+// watts is instantaneous; kwh and cost accumulate in RAM from startup.
+// budgetPercent can exceed 100. Only the drawn progress bar stops at 100%.
 struct Snapshot {
   Circuit circuits[3];
   float budgetPercent;
@@ -49,11 +54,13 @@ struct Snapshot {
 
 }  // namespace energy
 
-// Offline demonstration data source
+// Simulated meter and relay controller
 
 namespace energy {
 
-// Offline data source for exercising the UI while the team's providers are integrated.
+// This object owns the meter totals and trip history for the running simulation.
+// Bits 0, 1 and 2 in audibleEvents_ represent the circuits; bit 3 is the budget.
+// Acknowledging clears the sound requests. Relay states live in the snapshot.
 class DemoControl {
  public:
   void step(uint32_t nowMs, const float requestedAmps[3], Action action = Action::None);
@@ -119,7 +126,7 @@ private:
 
 }  // namespace energy
 
-// Offline control and billing
+// Current limits, energy accounting and budget alarms
 
 namespace energy {
 namespace {
@@ -130,6 +137,8 @@ constexpr uint8_t kBudgetEvent = 1u << 3;
 }
 
 void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action action) {
+  // There is no previous reading on startup. After that, unsigned subtraction
+  // gives the elapsed milliseconds even when the millis() counter wraps.
   const uint32_t elapsedMs = started_ ? nowMs - previousMs_ : 0u;
   previousMs_ = nowMs;
   // A new trip in this frame must still sound if an older event was acknowledged.
@@ -138,7 +147,9 @@ void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action acti
   double totalCost = 0.0;
   for (unsigned i = 0; i < 3; ++i) {
     Circuit& circuit = snapshot_.circuits[i];
-    // Charge for the state that was actually in effect during the preceding interval.
+    // The previous watts applied until this sample. W x ms / 3,600,000,000
+    // gives kWh. For example, 120 W for one hour adds 0.12 kWh and $0.018.
+    // A trip sets the next interval's power to zero and preserves past usage.
     const double addedKwh = static_cast<double>(circuit.watts) * elapsedMs / 3600000000.0;
     circuit.kwh += addedKwh;
     circuit.cost += addedKwh * kRate;
@@ -148,9 +159,13 @@ void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action acti
     const float amps = requestedAmps[i];
     const bool valid = amps >= 0.0f && amps <= 20.0f;
     const bool lowDemand = valid && amps < 14.0f;
+    // At power-up a circuit starts ON only with a valid reading below 14 A.
+    // A knob already at 14 A or higher therefore shows TRIP immediately.
     if (!started_) circuit.state = lowDemand ? CircuitState::On : CircuitState::Trip;
 
     if (circuit.state == CircuitState::On) {
+      // Once ON, three consecutive samples above 15 A trip this circuit.
+      // Exactly 15 A resets the count. An invalid reading trips immediately.
       overloadFrames_[i] = amps > 15.0f ? overloadFrames_[i] + 1 : 0;
       if (!valid || overloadFrames_[i] >= 3) {
         circuit.state = CircuitState::Trip;
@@ -159,6 +174,9 @@ void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action acti
     }
     if (circuit.state == CircuitState::Trip) {
       if (!started_) audibleEvents_ |= event;
+      // Remember when demand first fell below 14 A. Leaving that range
+      // restarts the wait. A red-button rearm checks every tripped circuit;
+      // each must have stayed below 14 A for at least one second.
       if (lowDemand && !cooling_[i]) coolSince_[i] = nowMs;
       cooling_[i] = lowDemand;
       if (action == Action::Rearm && lowDemand && nowMs - coolSince_[i] >= 1000u) {
@@ -168,9 +186,14 @@ void DemoControl::step(uint32_t nowMs, const float requestedAmps[3], Action acti
         audibleEvents_ &= static_cast<uint8_t>(~event);
       }
     }
+    // Model each enabled load at 120 V, using P = V x I. The knob still
+    // indicates requested current while its relay is tripped.
     circuit.watts = circuit.state == CircuitState::On ? kVolts * amps : 0.0f;
   }
 
+  // This demo charges a fixed $0.15/kWh. At $24 the OLED warns; the first
+  // crossing of $30 also sets the budget sound bit. Acknowledging that sound
+  // leaves the budget alert visible while the cost remains above the limit.
   snapshot_.tariff = Tariff::OffPeak;
   snapshot_.budgetPercent = static_cast<float>(100.0 * totalCost / kBudget);
   snapshot_.budgetWarning = totalCost >= kBudget * 0.8;
@@ -237,6 +260,8 @@ void costText(char* text, size_t capacity, double cost) {
 }
 
 void drawCircuits(Canvas& canvas, const Snapshot& snapshot) {
+  // Page 2 uses two lines per circuit: state and watts, then energy and cost.
+  // Cost rounds to cents here, so a short run can show kWh alongside $0.00.
   heading(canvas, "CIRCUIT TOTALS", "2/3");
   for (unsigned i = 0; i < 3; ++i) {
     const Circuit& circuit = snapshot.circuits[i];
@@ -273,6 +298,8 @@ void drawCost(Canvas& canvas, const Snapshot& snapshot) {
   canvas.line(0, 35, 127, 35);
   canvas.line(0, 32, 0, 34);
   canvas.line(127, 32, 127, 34);
+  // The bar has 126 usable pixels. Its outline stays visible at zero and
+  // the numeric percentage above it can continue past a full bar.
   const float percent = snapshot.budgetPercent;
   if (percent > 0) {
     const int pixels = percent >= 100 ? 126 : static_cast<int>(1.26f * percent + 0.5f);
@@ -295,6 +322,8 @@ void drawStatus(Canvas& canvas, const Snapshot& snapshot) {
     const char* name = i == 2 && used > 13 ? "Lts" : circuitNames[i];
     used += static_cast<size_t>(snprintf(trips + used, sizeof(trips) - used, " %s", name));
   }
+  // Give trip names the first status line. The second can still show a budget
+  // warning and the current Wi-Fi connection at the same time.
   const bool hasTrip = used > 4;
   const bool hasAdvisory = snapshot.budgetWarning || snapshot.budgetAlert || snapshot.anomaly;
   canvas.text(0, 46, hasTrip ? trips : (hasAdvisory ? "Active alerts" : "No active alarms"));
@@ -310,6 +339,8 @@ void drawStatus(Canvas& canvas, const Snapshot& snapshot) {
 }  // namespace
 
 bool MonitorUi::Button::update(uint32_t nowMs, bool pressed) {
+  // Mechanical contacts can flicker as they close. Restart the timer on each
+  // raw transition and report one edge after the input stays steady for 30 ms.
   if (pressed != raw) {
     raw = pressed;
     edgeMs = nowMs;
@@ -320,10 +351,13 @@ bool MonitorUi::Button::update(uint32_t nowMs, bool pressed) {
 }
 
 Action MonitorUi::buttons(uint32_t nowMs, bool pagePressed, bool ackPressed) {
+  // The green button advances once per stable press: Live -> Circuits -> Cost.
   if (pageButton_.update(nowMs, pagePressed) && pageButton_.stable) {
     page_ = (page_ + 1) % 3;
   }
 
+  // A short red press becomes ACK on release. Holding for two seconds sends
+  // one REARM; releasing after that hold must not send a second command.
   if (ackButton_.update(nowMs, ackPressed)) {
     if (!ackButton_.stable) {
       if (longPressSent_) return Action::None;
@@ -341,6 +375,8 @@ Action MonitorUi::buttons(uint32_t nowMs, bool pagePressed, bool ackPressed) {
 }
 
 void MonitorUi::appendWatts(float watts) {
+  // next_ is the next slot to write. After 60 samples it wraps around
+  // and overwrites the oldest second without shifting the whole array.
   history_[next_] = watts;
   next_ = (next_ + 1) % historySize_;
   if (count_ < historySize_) ++count_;
@@ -350,6 +386,8 @@ void MonitorUi::sample(uint32_t nowMs, const Snapshot& snapshot) {
   if (count_ == 0) {
     lastSampleMs_ = nowMs;
   } else {
+    // The OLED redraws several times per second; the chart stores one sample
+    // per second. A delay spanning the whole chart discards the old window.
     const uint32_t slots = (nowMs - lastSampleMs_) / sampleMs;
     if (!slots) return;
     lastSampleMs_ += slots * sampleMs;
@@ -373,6 +411,8 @@ void MonitorUi::drawLive(Canvas& canvas, const Snapshot& snapshot) const {
   canvas.line(3, 22, 3, 42);
   canvas.line(3, 42, 125, 42);
 
+  // Draw in chronological order with the newest point at the right.
+  // Scale to the largest visible reading, with a 1 W floor to avoid division by zero.
   const unsigned oldest = (next_ + historySize_ - count_) % historySize_;
   float peak = 1.0f;
   for (unsigned i = 0; i < count_; ++i) {
@@ -383,6 +423,7 @@ void MonitorUi::drawLive(Canvas& canvas, const Snapshot& snapshot) const {
   int lastY = 0;
   for (unsigned i = 0; i < count_; ++i) {
     const float watts = history_[(oldest + i) % historySize_];
+    // A negative sample marks a missed second. Break the line across that gap.
     if (watts < 0) {
       lastX = -1;
       continue;
@@ -413,12 +454,17 @@ constexpr int kWifiChannel = 6;
 constexpr uint32_t kWifiRetryMs = 15000;
 uint32_t lastWifiAttemptMs;
 
+// Each array uses Kitchen, HVAC, Lights order, even though the diagram places
+// HVAC on the left, Kitchen in the middle and Lights on the right.
+// Kitchen uses input 32 / relay 25, HVAC 33 / 26, and Lights 34 / 27.
 constexpr uint8_t kPotPins[] = {32, 33, 34};
 constexpr uint8_t kRelayPins[] = {25, 26, 27};
 constexpr uint8_t kPagePin = 16, kAckPin = 17, kLedPin = 19, kBuzzerPin = 18;
-// Same GPIO convention as the team's starter. Verify the module contacts in Wokwi.
+// These are the logic levels the sketch writes to each relay module's IN pin.
 constexpr uint8_t kRelayOn = HIGH, kRelayOff = LOW;
 
+// The display and serial monitor can both peek at this copy of the same frame.
+// audible records a pending sound event, including the quiet part of a pulsed alarm.
 struct Reading {
   energy::Snapshot display;
   bool audible;
@@ -455,6 +501,8 @@ static bool configureBuzzer();
 static const char* serialStateLabel(energy::CircuitState state);
 
 static bool configureBuzzer() {
+  // ESP32 hardware PWM generates the 1 kHz buzzer tone. On a 10-bit scale,
+  // duty 0 is silent and duty 512 gives a square wave at about 50% duty.
   ledc_timer_config_t timer{};
   timer.speed_mode = LEDC_LOW_SPEED_MODE;
   timer.duty_resolution = LEDC_TIMER_10_BIT;
@@ -477,6 +525,8 @@ void setup() {
     pinMode(pin, OUTPUT);
     digitalWrite(pin, kRelayOff);
   }
+  // Each button connects its input to ground. The internal pull-up makes
+  // an idle button read HIGH and a pressed button read LOW.
   pinMode(kPagePin, INPUT_PULLUP);
   pinMode(kAckPin, INPUT_PULLUP);
   pinMode(kLedPin, OUTPUT);
@@ -488,6 +538,8 @@ void setup() {
     return;
   }
   analogReadResolution(12);
+  // Probe the OLED at I2C address 0x3C on SDA 21 / SCL 22. If it is absent,
+  // the control task can still drive the relays and report readings over serial.
   if (Wire.begin(21, 22)) {
     Wire.beginTransmission(0x3C);
     displayReady = Wire.endTransmission() == 0 &&
@@ -503,6 +555,8 @@ void setup() {
     Serial.println("OLED unavailable; control and serial trace remain active.");
   }
 
+  // Readers need the latest frame, so one queue slot is sufficient for data.
+  // Button requests use a separate eight-slot queue; uiLock protects shared UI state.
   latestReading = xQueueCreate(1, sizeof(Reading));
   actions = xQueueCreate(8, sizeof(energy::Action));
   uiLock = xSemaphoreCreateMutex();
@@ -514,6 +568,8 @@ void setup() {
   if (!running) Serial.println("Task setup failed; relay outputs remain disabled.");
   else {
     Serial.println("ENERGY MONITOR | 120 V | $0.15/kWh");
+    // Start joining the simulator's open network on channel 6. The control
+    // tasks can already run, so startup does not wait for an IP address.
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);
@@ -530,6 +586,8 @@ static void controlTask(void*) {
   for (;;) {
     const uint32_t now = millis();
     float amps[3];
+    // Map the 12-bit ADC range 0..4095 to 0..20 A of requested load.
+    // Half scale is about 10 A, or 1,200 W on an enabled circuit.
     for (unsigned i = 0; i < 3; ++i) amps[i] = analogRead(kPotPins[i]) * (20.0f / 4095.0f);
 
     // Buttons only enqueue requests. All relay, alarm, and billing changes occur here.
@@ -547,11 +605,15 @@ static void controlTask(void*) {
       digitalWrite(kRelayPins[i], state == energy::CircuitState::On ? kRelayOn : kRelayOff);
       trip |= state == energy::CircuitState::Trip;
     }
+    // Any trip holds the red LED on. Otherwise the 100% budget alert toggles
+    // it every 200 ms; an 80% warning or anomaly toggles it every 500 ms.
     const bool fastBlink = (now / 200u) % 2u == 0;
     const bool slowBlink = (now / 500u) % 2u == 0;
     const bool ledOn = trip || (snapshot.budgetAlert ? fastBlink :
         (snapshot.budgetWarning || snapshot.anomaly) && slowBlink);
     digitalWrite(kLedPin, ledOn ? HIGH : LOW);
+    // An unacknowledged trip sounds continuously. A budget-only alarm pulses.
+    // Update the PWM duty only when the desired sound switches on or off.
     const bool sound = control.buzzerActive() && (control.overloadAudible() || fastBlink);
     if (sound != buzzerOn) {
       ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, sound ? 512u : 0u);
@@ -576,6 +638,8 @@ static void buttonTask(void*) {
     xSemaphoreTake(uiLock, portMAX_DELAY);
     const energy::Action action = ui.buttons(now, page, ack);
     xSemaphoreGive(uiLock);
+    // Poll every 10 ms. The send has zero wait; if the queue is full the
+    // request is dropped and button polling continues.
     if (action != energy::Action::None) xQueueSend(actions, &action, 0);
     vTaskDelayUntil(&previousWake, pdMS_TO_TICKS(10));
   }
@@ -586,6 +650,8 @@ static void displayTask(void*) {
   for (;;) {
     Reading reading;
     if (xQueuePeek(latestReading, &reading, 0) == pdTRUE) {
+      // NET ON means the ESP32 is associated with Wi-Fi. It says nothing
+      // about cloud uploads or clock synchronization. Only this display copy is updated.
       reading.display.networkOnline = WiFi.status() == WL_CONNECTED;
       display.clearDisplay();
       xSemaphoreTake(uiLock, portMAX_DELAY);
@@ -617,6 +683,8 @@ static void serviceWifi() {
   } else if (!connected && wasConnected) {
     Serial.println("Wi-Fi disconnected.");
   }
+  // Retry on the first observed disconnect, then every 15 seconds while
+  // offline. Log the assigned IP once each time a connection is established.
   if (!connected && (wasConnected || now - lastWifiAttemptMs >= kWifiRetryMs)) {
     Serial.println("Reconnecting to Wokwi-GUEST...");
     WiFi.begin(kWifiSsid, "", kWifiChannel);
@@ -626,7 +694,8 @@ static void serviceWifi() {
 }
 
 void loop() {
-  // Wi-Fi retries and serial output run independently of the meter and controls.
+  // About once per second, print the latest control frame without consuming it.
+  // Extra decimal places make small kWh and dollar increments visible during a demo.
   if (running) serviceWifi();
   Reading reading;
   if (running && xQueuePeek(latestReading, &reading, 0) == pdTRUE) {
