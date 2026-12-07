@@ -5,7 +5,7 @@
 Team Information:
 - Thanh Hoang Gia Duong
 - Doan Huong Thuc Pham
-- Ming Ou
+- Mingliang Ou
 
 Project Description:
 Multi Circuit Smart Energy Monitor is an ESP32 and Wokwi educational prototype for three simulated electrical
